@@ -784,6 +784,8 @@ DriftNet sends 16 post-fader mono tracks over Ethernet to a Mac, using the
 DriftNet for Mac is the receiver. Use a trusted
 network. Any local Mac can request a connection and audio is unencrypted.
 
+![The DriftNet app on a Mac, previewing an SP-16 over Ethernet, with level meters for all 16 network tracks.](.github/screenshots/driftnet-mac.webp)
+
 1. Install [DriftNet for Mac](https://github.com/hdslave/DriftNet) and restart
    once for the bundled **DriftNet SP-16** CoreAudio device.
 2. Connect both endpoints to the same wired IPv4 subnet. Open DriftNet, allow
