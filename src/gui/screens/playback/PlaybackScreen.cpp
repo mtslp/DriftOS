@@ -342,7 +342,7 @@ private:
         if (e.value == touch::kUp)
         {
             if (pan_ == 1 && ! panMoved_) // a tap on the overview moves the window there (M p.36)
-                centre_ = clampCentre(tapCentre_, m.frames, m.zoomX);
+                centre_ = clampCentre(static_cast<double>(tapCentre_), m.frames, m.zoomX);
             drag_ = -1;
             pan_ = 0;
             panMoved_ = false;
