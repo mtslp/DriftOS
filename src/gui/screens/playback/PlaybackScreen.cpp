@@ -10,9 +10,10 @@
 //   - START / LOOP START / LENGTH are always stored in sample frames (the engine's unit); END = START + LENGTH.
 //     GRID SNAP snaps a dragged START / LOOP START / END flag to the drawn slice grid (the equal grid of N =
 //     gridCount, or the moved / added points, SLC-011), PLY-004.
-//   - The active cursor is the flag whose value changed last (encoder, lock or drag); the rotary zooms in time about
-//     it, SHIFT + rotary zooms vertically (UI-237); a tap on the overview moves the window (M p.36); a drag on a flag
-//     moves it with snapping (UI-209).
+//   - The active cursor is the flag whose value changed last (encoder, lock or drag). The rotary zooms in time about
+//     the centre of the visible window, so the view stays where it is, SHIFT + rotary zooms vertically (UI-237); a
+//     touch on the overview jumps the window there at once and dragging it or the waveform pans the zoomed window
+//     (M p.36); a drag on a flag moves it with snapping (UI-209).
 //   - While a step is held, locked S / L / E positions show as mod ghost flags (UID-707).
 // v2: the sample comes from the "samples" view, the slice grid from "slices" (gui/screens/setslice/SliceView.h).
 // v1's playback.gridSnap has no catalogue row yet: GRID SNAP reads OFF until the domain provides the key.
@@ -182,9 +183,10 @@ public:
                         k == 2 ? std::min(m.frames, m.start + static_cast<std::int64_t>(v)) : toFrames(v, m);
                 }
             }
-        m.zoomX = zoomX_;
+        const double maxZoom = m.frames > 0 ? std::max(1.0, static_cast<double>(m.frames) / 944.0) : 1.0;
+        m.zoomX = std::clamp(zoomX_, 1.0, maxZoom);
         m.zoomY = zoomY_;
-        m.zoomCentre = centre_;
+        m.zoomCentre = clampCentre(centre_, m.frames, m.zoomX);
         return m;
     }
 
@@ -251,6 +253,17 @@ private:
         const double maxZoom = std::max(2.0, static_cast<double>(view_.frames) / 944.0);
         return static_cast<float>(std::log2(zoomX_) / std::log2(maxZoom));
     }
+    // The window's centre kept so the whole window stays inside the sample: no dead zone at the ends when panning.
+    static double clampCentre(double c, std::int64_t frames, double zoomX) noexcept
+    {
+        if (frames <= 0)
+            return 0.5;
+        const double f = static_cast<double>(frames), len = f / std::max(1.0, zoomX);
+        if (len >= f)
+            return 0.5;
+        const double half = len / 2.0;
+        return std::clamp(c * f, half, f - half) / f;
+    }
     bool zoom(int detents, bool vertical)
     {
         const auto m = model();
@@ -261,10 +274,10 @@ private:
         else
         {
             const double maxZoom = std::max(1.0, static_cast<double>(m.frames) / 944.0);
-            zoomX_ = std::clamp(zoomX_ * std::pow(2.0, detents / 2.0), 1.0, maxZoom);
-            // Zoom about the active cursor (UI-237).
-            const std::int64_t at = active_ == 0 ? m.start : active_ == 1 ? m.loopStart : m.end;
-            centre_ = static_cast<double>(at) / static_cast<double>(m.frames);
+            zoomX_ = std::clamp(m.zoomX * std::pow(2.0, detents / 2.0), 1.0, maxZoom);
+            // Zoom about the centre of the visible window: it stays where it is and the window grows or shrinks
+            // around it, kept inside the sample.
+            centre_ = clampCentre(centre_, m.frames, zoomX_);
         }
         return true;
     }
@@ -276,19 +289,42 @@ private:
         if (e.value == touch::kUp)
         {
             drag_ = -1;
+            pan_ = 0;
             return true;
         }
-        if (e.value == touch::kDrag && drag_ >= 0)
+        if (e.value == touch::kDrag)
         {
-            moveCursor(drag_, WaveformEditor::frameAt(m, plot, x + grabDx_), m);
-            return true;
+            if (drag_ >= 0)
+            {
+                moveCursor(drag_, WaveformEditor::frameAt(m, plot, x + grabDx_), m);
+                return true;
+            }
+            if (pan_ != 0 && m.frames > 0) // drag the window: the waveform follows the finger 1:1
+            {
+                const double wl = WaveformEditor::windowLength(m);
+                const double span = pan_ == 1 ? static_cast<double>(WaveformEditor::kOverview.w) - 48.0 : static_cast<double>(plot.w);
+                const double spanFrames = pan_ == 1 ? static_cast<double>(m.frames) : wl;
+                const double dx = static_cast<double>(x - panX0_);
+                // The overview's frame follows the finger; on the waveform the waveform itself does (the window
+                // moves the other way).
+                const double ws = std::clamp(panStart_ + (pan_ == 1 ? dx : -dx) / span * spanFrames, 0.0,
+                                             std::max(0.0, static_cast<double>(m.frames) - wl));
+                centre_ = (ws + wl / 2.0) / static_cast<double>(m.frames);
+                return true;
+            }
+            return false;
         }
         if (e.value != touch::kDown)
             return false;
         const auto ov = WaveformEditor::kOverview;
         if (contains(ov, x, y) && m.frames > 0)
         {
-            centre_ = static_cast<double>(std::clamp((x - ov.x - 24) / (ov.w - 48), 0.0f, 1.0f)); // move the window
+            // A touch on the overview jumps the window to that point (M p.36) at once; a drag goes on from there.
+            const double at = static_cast<double>(std::clamp((x - ov.x - 24) / (ov.w - 48), 0.0f, 1.0f));
+            centre_ = clampCentre(at, m.frames, m.zoomX);
+            pan_ = 1;
+            panX0_ = x;
+            panStart_ = WaveformEditor::windowStart(model());
             return true;
         }
         if (! contains(WaveformEditor::kEditor, x, y) || m.frames <= 0)
@@ -313,6 +349,12 @@ private:
             active_ = best;
             grabDx_ = (best == 0 ? xs : best == 1 ? xl : xe) - x; // the marker keeps its offset from the finger
         }
+        else // away from the flags: dragging pans the zoomed waveform
+        {
+            pan_ = 2;
+            panX0_ = x;
+            panStart_ = WaveformEditor::windowStart(m);
+        }
         return true;
     }
     void moveCursor(int k, std::int64_t frame, const WaveformModel& m)
@@ -329,6 +371,11 @@ private:
     double zoomX_ = 1, zoomY_ = 1, centre_ = 0.5;
     int drag_ = -1;
     float grabDx_ = 0;
+    // Pan gesture: 0 none, 1 on the overview (the window frame follows the finger), 2 on the waveform (the waveform
+    // follows the finger). panStart_ is the window's start frame when the touch went down.
+    int pan_ = 0;
+    float panX0_ = 0;
+    double panStart_ = 0;
     mutable SampleView view_ {};
     mutable std::array<std::int64_t, kMaxSlices + 1> points_ {};
     mutable std::array<ColumnSpec, 3> shownSpecs_ {};
