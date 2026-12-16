@@ -5,6 +5,7 @@
 #include "app/Document.h"
 #include "app/EngineHost.h"
 #include "app/GuiHost.h"
+#include "app/ModelParamSource.h"
 #include "app/SampleHost.h"
 #include "app/SettingsValues.h"
 #include "app/UiRouter.h"
@@ -1102,6 +1103,69 @@ TEST_CASE("track area: BROWSE lists the library, loads a file onto a track and u
     CHECK(a.bus.project().scenes[0].tracks[2].playback.sample.empty());
     REQUIRE(a.bus.undo());
     CHECK_FALSE(a.bus.project().scenes[0].tracks[2].playback.sample.empty());
+}
+
+TEST_CASE("track area: PLAYBACK's GRID SNAP moves START, LOOP START and LENGTH by grid lines on the encoders",
+          "[app][track]")
+{
+    const auto lib = fs::path(APP_ARTIFACT_DIR) / "app" / "track-grid-snap";
+    fs::remove_all(lib);
+    fs::create_directories(lib / "Samples");
+    writeWav(lib / "Samples" / "tone.wav", 44100);
+    app::SampleHost samples(base::threads::ThreadMap {}, lib, [] { return fs::path {}; });
+    Area a(&samples);
+    auto rowOf = [&](std::string_view name) {
+        const auto* b = a.view<gui::screens::BrowseView>("browse");
+        for (std::size_t i = 0; i < b->rows.size(); ++i)
+            if (b->rows[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    };
+    REQUIRE(a.cmd("browse.open", 0));
+    REQUIRE(a.cmd("browse.toggle", 0, 0));
+    REQUIRE(a.cmd("browse.toggle", rowOf("Samples"), 0));
+    REQUIRE(a.cmd("browse.load", 0, rowOf("tone.wav"), 0));
+    samples.workers().drain();
+    samples.frame();
+    auto& values = a.router.values();
+    gui::ScreenRegistry screens;
+    gui::BodyRegistry bodies;
+    gui::screens::registerAll(screens, bodies);
+    app::ModelParamSource source(a.bus);
+    source.setFallback(&values);
+    gui::Shell shell({.screens = &screens, .bodies = &bodies, .values = &source,
+                      .views = [&](std::string_view key) { return a.router.view(key); }});
+    REQUIRE(shell.open("track.playback"));
+    gui::DrawList draw;
+    shell.frame(draw, 1000);
+    const auto scope = shell.state().trackScope(1);
+    const auto turn = [&](hal::Control knob, std::int16_t detents) {
+        shell.dispatch({hal::ControlEvent::Kind::Turn, knob, detents}, 1200);
+    };
+    constexpr int line = 44100 / 16; // the equal 16-slice grid
+    // With GRID SNAP on, one detent = one grid line (not 441 frames that would snap back to the same line).
+    values.set("playback.gridSnap", scope, 1.0f);
+    shell.frame(draw, 1100);
+    turn(hal::Control::Knob2, 1);
+    CHECK(source.get("playback.start", scope) == Catch::Approx(static_cast<float>(line)));
+    turn(hal::Control::Knob2, 1);
+    CHECK(source.get("playback.start", scope) == Catch::Approx(static_cast<float>(2 * line)));
+    turn(hal::Control::Knob2, -1);
+    CHECK(source.get("playback.start", scope) == Catch::Approx(static_cast<float>(line)));
+    turn(hal::Control::Knob3, -5); // LOOP START never goes below START
+    CHECK(source.get("playback.loopStart", scope) == Catch::Approx(static_cast<float>(line)));
+    turn(hal::Control::Knob3, 2);
+    CHECK(source.get("playback.loopStart", scope) == Catch::Approx(static_cast<float>(3 * line)));
+    turn(hal::Control::Knob4, -1); // END moves a line at a time; LENGTH = END − START
+    CHECK(source.get("playback.length", scope) == Catch::Approx(static_cast<float>(15 * 44100 / 16 - line)));
+    turn(hal::Control::Knob4, 1);
+    CHECK(source.get("playback.length", scope) == Catch::Approx(static_cast<float>(44100 - line)));
+    // With GRID SNAP off the same turn is the ordinary 441-frame step.
+    values.set("playback.gridSnap", scope, 0.0f);
+    shell.frame(draw, 1300);
+    const float before = source.get("playback.start", scope);
+    turn(hal::Control::Knob2, 1);
+    CHECK(source.get("playback.start", scope) == Catch::Approx(before + 441.0f));
 }
 
 TEST_CASE("track area: MOTION lists the track's lanes and clears them", "[app][track]")
