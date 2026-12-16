@@ -274,7 +274,7 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   On HOME, turn TIME STRETCH past WAVE to use it on one sample track. Longer grains carry the bass, shorter grains
   carry the highs, and both line up at detected hits. Pitch stays independent of tempo over ±12 semitones.
   For all MASTER TEMPO tracks, choose **UTILITY → AUDIO → STRETCH ENGINE → TWO BAND**. WSOLA remains the default.
-  Playback and RENDER AUDIO use the sample’s saved BPM, then its bar count, and estimate the tempo from length if neither is available.
+  Playback and RENDER AUDIO use the sample’s saved BPM, then its bar count, and estimate the tempo from the played region or loop (the whole file only when neither is set) if neither is available.
   The track mode saves with the project. The engine preference stays on the machine and also applies to RENDER AUDIO.
   A stock SP-16 reads TWO BAND as MASTER TEMPO. DriftOS restores TWO BAND from its saved settings in the package.
 - **TIME STRETCH GRAIN and WAVE** from tristantinus's EMBER16. Set TIME STRETCH
@@ -313,7 +313,10 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   the length uses the tempo at the end of the take. A length over 64 seconds is halved until it fits.
   Changing SOURCE, opening a project or creating one starts fresh history. Missing audio is silent and the take
   still ends on the selected beat. The WAV in `Recordings/` keeps a beat on either side for NUDGE. Pads and saved
-  projects use the selected window. LOOP AFTER REC is canceled if its track is in another scene.
+  projects use the selected window. A recorded take writes its exact tempo and bar count in the stock `.dat`
+  sidecar beside the WAV (LIVE SAMPLING at its tempo, or SAMPLING with REC LENGTH), so TIME STRETCH plays the take's
+  loop at the right tempo rather than estimating it from the padded file; edits keep the sidecar. LOOP AFTER REC is
+  canceled if its track is in another scene.
   Before changing projects, save or unload pending live takes. LAST TAKE › SAVE keeps the latest take.
   LAST TAKE › SAVE ALL LIVE TAKES keeps outstanding live takes across scenes.
 - **Touch-strip SCRATCH** from LiveSP16. Press SHIFT + touch-strip MODE to enter or leave SCRATCH. Start a sample and

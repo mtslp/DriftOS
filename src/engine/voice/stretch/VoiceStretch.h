@@ -60,10 +60,13 @@ public:
         attach(bank, lane);
         o.attach(otherBank, otherLane);
     }
-    void setTempo(double projectBpm, float sampleBpm) noexcept
+    // regionFrames: the track's played period (its loop when looping, else its region), the PLY-031 estimate's length
+    // when the sample's BPM is unknown; 0 = the whole buffer.
+    void setTempo(double projectBpm, float sampleBpm, std::int64_t regionFrames = 0) noexcept
     {
         projectBpm_ = projectBpm;
         sampleBpm_ = sampleBpm;
+        regionFrames_ = regionFrames;
     }
     double projectBpm() const noexcept { return projectBpm_; }
     double sampleBpm(const SampleBuffer* b) noexcept; // the known or estimated BPM of `b` (0 without a buffer)
@@ -103,7 +106,9 @@ private:
     };
     base::Memo<PlanKey, StretchPlan> plan_;
     float sampleBpm_ = 0.0f;
+    std::int64_t regionFrames_ = 0;
     const SampleBuffer* estimatedFor_ = nullptr;
+    std::int64_t estimatedFrames_ = -1;
     double estimatedBpm_ = 0.0;
 
     bool active_ = false, feeding_ = false, twoBand_ = false;

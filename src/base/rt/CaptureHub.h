@@ -148,6 +148,8 @@ struct FinishedTake
     std::int32_t channels = 2;           // the ring's source when the take finished: 1 = mono on both sides
     std::int64_t sourceStart = 0;        // first frame of the current uninterrupted SOURCE
     std::int32_t nudge = 0;              // audible window at completion, even if another take is armed
+    float bpm = 0.0f;                    // the take's tempo (ctx.barTempo() at its start; 0 = not recorded)
+    float bars = 0.0f;                   // the window's length in bars (REC LENGTH, or MANUAL's measure)
 };
 inline constexpr int kFinishedSlots = 4;
 
@@ -235,6 +237,7 @@ struct CaptureStatus
         std::atomic<std::int64_t> start {-1}, length {0};
         std::atomic<std::int32_t> margin {0}, track {0}, scene {0}, channels {2}, nudge {0};
         std::atomic<std::int64_t> sourceStart {0};
+        std::atomic<float> bpm {0.0f}, bars {0.0f};
     };
     std::array<FinishedSlot, kFinishedSlots> finished {};
     std::atomic<std::uint32_t> finishedCount {0}; // records written; the next goes to slot finishedCount % slots
@@ -257,6 +260,8 @@ struct CaptureStatus
         f.channels.store(t.channels, rx);
         f.sourceStart.store(t.sourceStart, rx);
         f.nudge.store(t.nudge, rx);
+        f.bpm.store(t.bpm, rx);
+        f.bars.store(t.bars, rx);
         f.writes.store(w + 2, std::memory_order_release);
         finishedCount.store(n + 1, std::memory_order_release);
     }
@@ -278,6 +283,8 @@ struct CaptureStatus
         t.channels = f.channels.load(rx);
         t.sourceStart = f.sourceStart.load(rx);
         t.nudge = f.nudge.load(rx);
+        t.bpm = f.bpm.load(rx);
+        t.bars = f.bars.load(rx);
         std::atomic_thread_fence(std::memory_order_acquire);
         return f.writes.load(rx) == w;
     }
