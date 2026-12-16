@@ -267,12 +267,22 @@ struct BrowsePart : std::enable_shared_from_this<BrowsePart>
         focusRow(f);
     }
 
-    // browse.resume: the tree as it was left (the first entry opens down to the track's file, as browse.open).
+    // browse.resume: a sample track opens on its own file (as browse.open); an empty track restores the tree as it
+    // was left, the last folder browsed (or the roots on the first entry).
     void resume(int track)
     {
-        if (! visited)
+        if (track >= 0 && track < base::kTracks && ! assignedPath(sh.scene(), track).empty())
         {
             open(track);
+            return;
+        }
+        if (! visited)
+        {
+            visited = true;
+            roots();
+            view.focusRow = 0;
+            ++view.focusSerial;
+            focusRow(0);
             return;
         }
         if (! query.empty()) // TEXT: the hits stay, the focus too
@@ -303,10 +313,16 @@ struct BrowsePart : std::enable_shared_from_this<BrowsePart>
         return ref != nullptr ? ref->path : std::string {};
     }
 
-    // browse.open: the roots, then down to the track's file (LIB-018).
+    // browse.open: the roots, then down to the track's file (LIB-018). A TEXT search ends: the file is in the tree.
     void open(int track)
     {
         visited = true;
+        if (! query.empty())
+        {
+            query.clear();
+            title.clear();
+            values[kFilterType] = 0;
+        }
         roots();
         const std::string path = assignedPath(sh.scene(), track & (base::kTracks - 1));
         int target = -1;
