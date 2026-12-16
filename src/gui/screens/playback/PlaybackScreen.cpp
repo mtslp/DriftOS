@@ -131,8 +131,10 @@ public:
         }
         m.loop = trackFlag(h, "playback.loop", t);
         m.reverse = trackFlag(h, "playback.reverse", t);
-        const float vs = trackParam(h, "playback.start", t), vl = trackParam(h, "playback.loopStart", t),
-                    vn = trackParam(h, "playback.length", t, static_cast<float>(m.frames));
+        const float vs = trackParam(h, "playback.start", t), vl = trackParam(h, "playback.loopStart", t);
+        float vn = trackParam(h, "playback.length", t, static_cast<float>(m.frames));
+        if (vn <= 0.0f) // LENGTH 0 (a fresh track) is the whole sample
+            vn = static_cast<float>(m.frames);
         m.start = toFrames(vs, m);
         m.loopStart = std::max(m.start, toFrames(vl, m));
         m.end = std::clamp<std::int64_t>(m.start + static_cast<std::int64_t>(vn), m.start, m.frames);
@@ -228,24 +230,76 @@ private:
     {
         return std::clamp<std::int64_t>(static_cast<std::int64_t>(v), 0, m.frames);
     }
-    // The grid frame nearest to f while GRID SNAP is on (the grid drawn behind the waveform); END may reach the end.
-    static std::int64_t snapFrame(std::int64_t f, const WaveformModel& m, bool end) noexcept
+    // GRID SNAP: the grid behind the waveform is lines 0 … lineCount − 1 (start frames) plus the sample end as line
+    // `lineCount` (an END may reach it). Line frames are the moved / added slice points or the equal grid.
+    static bool hasGrid(const WaveformModel& m) noexcept
     {
-        if (! m.gridSnap || m.frames <= 0)
-            return f;
-        if (m.slicePoints.size() >= 2) // the moved / added points; the last entry is the sample end
+        return m.gridSnap && m.frames > 0 && (m.slicePoints.size() >= 2 || m.gridCount > 1);
+    }
+    static int lineCount(const WaveformModel& m) noexcept
+    {
+        return m.slicePoints.size() >= 2 ? static_cast<int>(m.slicePoints.size()) - 1 : std::max(1, m.gridCount);
+    }
+    static std::int64_t lineFrame(int line, const WaveformModel& m) noexcept
+    {
+        const int n = lineCount(m);
+        line = std::clamp(line, 0, n);
+        if (m.slicePoints.size() >= 2)
+            return m.slicePoints[static_cast<std::size_t>(line)];
+        return line == n ? m.frames : static_cast<std::int64_t>(line) * m.frames / n;
+    }
+    // The line whose frame is nearest to f, between `lo` and `hi`.
+    static int nearestLine(std::int64_t f, const WaveformModel& m, int lo, int hi) noexcept
+    {
+        const int n = lineCount(m);
+        if (m.slicePoints.size() >= 2)
         {
-            const std::size_t last = m.slicePoints.size() - (end ? 1 : 2);
-            std::int64_t best = m.slicePoints[end ? 1 : 0];
-            for (std::size_t k = end ? 1 : 0; k <= last; ++k)
-                if (std::llabs(m.slicePoints[k] - f) < std::llabs(best - f))
-                    best = m.slicePoints[k];
+            int best = lo;
+            for (int k = lo; k <= hi; ++k)
+                if (std::llabs(lineFrame(k, m) - f) < std::llabs(lineFrame(best, m) - f))
+                    best = k;
             return best;
         }
-        const int n = std::max(1, m.gridCount);
-        const auto g = std::clamp<std::int64_t>(std::llround(static_cast<double>(f) * n / static_cast<double>(m.frames)),
-                                                end ? 1 : 0, end ? n : n - 1);
-        return g * m.frames / n;
+        const int g = static_cast<int>(std::clamp<std::int64_t>(
+            std::llround(static_cast<double>(f) * n / static_cast<double>(m.frames)), lo, hi));
+        return g;
+    }
+    // The grid frame nearest to f while GRID SNAP is on; LOOP START stays at or after START, END strictly after it.
+    static std::int64_t snapFrame(std::int64_t f, const WaveformModel& m, int cursor) noexcept
+    {
+        if (! hasGrid(m))
+            return f;
+        const int n = lineCount(m);
+        int lo = 0, hi = n;
+        if (cursor == 1) // LOOP START: from the first line at or after START
+            while (lo < n && lineFrame(lo, m) < m.start)
+                ++lo;
+        else if (cursor == 2) // END: from the first line past START
+            while (lo < n && lineFrame(lo, m) <= m.start)
+                ++lo;
+        hi = std::max(lo, hi);
+        return lineFrame(nearestLine(f, m, lo, hi), m);
+    }
+    // One detent on START / LOOP START / LENGTH with GRID SNAP on moves the flag one grid line (the same line
+    // sequence the flags snap to), instead of 441 frames that would snap back to the same line.
+    static bool gridTurn(int column, int detents, bool fine, const WaveformModel& m, std::int64_t& frame,
+                         bool lengthZero = false) noexcept
+    {
+        if (! hasGrid(m) || fine || column < 1 || column > 3)
+            return false;
+        const int cursor = column - 1;
+        const std::int64_t cur = cursor == 0 ? m.start : cursor == 1 ? m.loopStart : (lengthZero ? m.frames : m.end);
+        const int n = lineCount(m);
+        int lo = 0;
+        if (cursor == 1)
+            while (lo < n && lineFrame(lo, m) < m.start)
+                ++lo;
+        else if (cursor == 2)
+            while (lo < n && lineFrame(lo, m) <= m.start)
+                ++lo;
+        const int line = nearestLine(cur, m, lo, n);
+        frame = lineFrame(std::clamp(line + detents, lo, n), m);
+        return true;
     }
     float zoomLevel() const noexcept
     {
@@ -362,12 +416,41 @@ private:
     }
     void moveCursor(int k, std::int64_t frame, const WaveformModel& m)
     {
+        frame = std::clamp<std::int64_t>(snapFrame(frame, m, k), 0, m.frames);
+        writeCursor(k, frame, m);
+    }
+    void writeCursor(int k, std::int64_t frame, const WaveformModel& m)
+    {
         const int t = host_->state().selectedTrack;
-        frame = std::clamp<std::int64_t>(snapFrame(frame, m, k == 2), 0, m.frames);
-        if (k == 2)
-            setTrackParam(*host_, "playback.length", t, static_cast<float>(std::max<std::int64_t>(1, frame - m.start)));
-        else
-            setTrackParam(*host_, kCursorIds[k], t, static_cast<float>(frame));
+        const auto& st = host_->state();
+        const float v = k == 2 ? static_cast<float>(std::max<std::int64_t>(1, frame - m.start)) : static_cast<float>(frame);
+        if (st.stepHeld > 0)
+        {
+            const auto scope = st.trackScope(t);
+            float cur = 0;
+            if (host_->values().lockOf(kCursorIds[k], scope, st.heldPatternStep(), cur))
+                host_->values().setLock(kCursorIds[k], scope, st.heldPatternStep(), v);
+            else
+                setTrackParam(*host_, kCursorIds[k], t, v);
+            return;
+        }
+        setTrackParam(*host_, kCursorIds[k], t, v);
+    }
+    // START / LOOP START / LENGTH with GRID SNAP on: a detent moves the flag one grid line.
+    bool stripTurn(int column0, const ColumnSpec& spec, int detents, bool fine) override
+    {
+        (void) spec;
+        if (host_ == nullptr || grainPage() || column0 < 1 || column0 > 3)
+            return false;
+        const auto m = model();
+        const int t = host_->state().selectedTrack;
+        const bool lengthZero = column0 == 3 && trackParam(*host_, "playback.length", t, 1.0f) <= 0.0f;
+        std::int64_t frame = 0;
+        if (! gridTurn(column0, detents, fine, m, frame, lengthZero))
+            return false;
+        active_ = column0 - 1;
+        writeCursor(column0 - 1, frame, m);
+        return true;
     }
 
     ScreenHost* host_;
