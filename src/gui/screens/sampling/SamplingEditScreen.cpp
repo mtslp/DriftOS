@@ -19,7 +19,8 @@
 //     during its take drops it; other pads keep the take's track selected. TRACK + pad selects a track without
 //     recording (surface/PadModes); while a take runs the screen keeps its track (SelectionKeeper).
 //   - Leaving with an unsaved take asks `Discard the recording?` (popup `sampling.discard`, UID-784, LeaveGuard).
-//   - Rotary: the rail; SHIFT + rotary zooms about the last-touched flag.
+//   - Rotary: the rail; past SAVE CHANGES it zooms the waveform about the centre of the visible window. A touch on
+//     the overview jumps the window there and dragging it or the waveform pans the zoomed window, as on PLAYBACK.
 // v1 drove the sampler itself (m5::SamplingHost); here the app's sampling session publishes the capture hub and the
 // take's document side in the "sampling" view (SamplingView.h) and takes UiCommands (sampling/Commands.md).
 #include "gui/screens/sampling/SamplingParts.h"
@@ -146,8 +147,10 @@ public:
             return false;
         if (e.control == hal::Control::Selector && e.kind == Kind::Turn)
         {
-            if (! host_->state().shift)
-                return false; // the rail takes the rotary
+            // Once the rotary has moved past the rail into the editor (railFocusEnter), it zooms the waveform; on an
+            // empty pad or while recording it goes back to the rail (false lets the shell move the focus there).
+            if (recording() || ! hasSample())
+                return false;
             zoom(e.value);
             return true;
         }
@@ -164,6 +167,8 @@ public:
     }
 
     // --- RailOwner ---------------------------------------------------------------------------------------------------
+    // Turning past SAVE CHANGES gives the rotary to the waveform zoom when there is a take to zoom.
+    bool railFocusEnter(int) override { return hasSample() && ! recording(); }
     bool railActivate(int index, const RailItemSpec&, float, float) override
     {
         if (host_ == nullptr)
@@ -299,7 +304,6 @@ public:
             start = std::clamp<std::int64_t>(start + detents * step, 0, end - 1);
         else
             end = std::clamp<std::int64_t>(end + detents * step, start + 1, s.frames);
-        active_ = column0 == kColSelStart ? 0 : 2;
         setSelection(start, end);
         return true;
     }
@@ -353,6 +357,17 @@ private:
         setParam("playback.loopStart", static_cast<float>(start));
         setParam("playback.length", static_cast<float>(end - start));
     }
+    // The window's centre kept so the whole window stays inside the sample (as PLAYBACK's editor).
+    static double clampCentre(double c, std::int64_t frames, double zoomX) noexcept
+    {
+        if (frames <= 0)
+            return 0.5;
+        const double f = static_cast<double>(frames), len = f / std::max(1.0, zoomX);
+        if (len >= f)
+            return 0.5;
+        const double half = len / 2.0;
+        return std::clamp(c * f, half, f - half) / f;
+    }
     WaveformModel editorModel() const
     {
         WaveformModel m;
@@ -367,13 +382,15 @@ private:
         m.start = m.loopStart = start;
         m.end = end;
         m.activeCursor = -1;
-        m.zoomX = zoomX_;
-        m.zoomCentre = centre_;
+        const double maxZoom =
+            m.frames > 0 ? std::max(1.0, static_cast<double>(m.frames) / static_cast<double>(kPlotW)) : 1.0;
+        m.zoomX = std::clamp(zoomX_, 1.0, maxZoom);
+        m.zoomCentre = clampCentre(centre_, m.frames, m.zoomX);
         return m;
     }
     float zoomLevel(const WaveformModel& m) const noexcept
     {
-        const double maxZoom = std::max(2.0, static_cast<double>(m.frames) / 840.0);
+        const double maxZoom = std::max(2.0, static_cast<double>(m.frames) / static_cast<double>(kPlotW));
         return static_cast<float>(std::log2(zoomX_) / std::log2(maxZoom));
     }
     void zoom(int detents)
@@ -381,9 +398,11 @@ private:
         const auto m = editorModel();
         if (m.frames <= 0)
             return;
-        const double maxZoom = std::max(1.0, static_cast<double>(m.frames) / 840.0);
-        zoomX_ = std::clamp(zoomX_ * std::pow(2.0, detents / 2.0), 1.0, maxZoom);
-        centre_ = static_cast<double>(active_ == 2 ? m.end : m.start) / static_cast<double>(m.frames);
+        const double maxZoom = std::max(1.0, static_cast<double>(m.frames) / static_cast<double>(kPlotW));
+        zoomX_ = std::clamp(m.zoomX * std::pow(2.0, detents / 2.0), 1.0, maxZoom);
+        // Zoom about the centre of the visible window: it stays where it is and the window grows or shrinks around
+        // it, kept inside the sample.
+        centre_ = clampCentre(centre_, m.frames, zoomX_);
     }
     bool quantized() const { return asInt(settings_.get(kSmpQuantize)) > 0; }
 
@@ -567,6 +586,7 @@ private:
         if (e.value == touch::kUp)
         {
             drag_ = -1;
+            pan_ = 0;
             return true;
         }
         if (e.value == touch::kDown && contains(chipRect_, x, y)) // SOURCE: fixed while a take records (SMP-001)
@@ -577,28 +597,60 @@ private:
         }
         const auto m = editorModel();
         const RectF plot {kPlotX, kEditor.y, kPlotW, kEditor.h};
-        if (e.value == touch::kDrag && drag_ >= 0 && m.frames > 0 && ! recording())
+        if (e.value == touch::kDrag)
         {
-            std::int64_t start = 0, end = 0;
-            selection(start, end);
-            const auto f = WaveformEditor::frameAt(m, plot, x);
-            if (drag_ == 0)
-                start = std::clamp<std::int64_t>(f, 0, end - 1);
-            else
-                end = std::clamp<std::int64_t>(f, start + 1, m.frames);
-            setSelection(start, end);
+            if (drag_ >= 0 && m.frames > 0 && ! recording()) // drag the S / E flag
+            {
+                std::int64_t start = 0, end = 0;
+                selection(start, end);
+                const auto f = WaveformEditor::frameAt(m, plot, x);
+                if (drag_ == 0)
+                    start = std::clamp<std::int64_t>(f, 0, end - 1);
+                else
+                    end = std::clamp<std::int64_t>(f, start + 1, m.frames);
+                setSelection(start, end);
+                return true;
+            }
+            if (pan_ != 0 && m.frames > 0 && ! recording()) // drag the zoomed window, as on PLAYBACK
+            {
+                const double wl = WaveformEditor::windowLength(m);
+                const double span = pan_ == 1 ? static_cast<double>(kOverview.w) - 48.0 : static_cast<double>(kPlotW);
+                const double spanFrames = pan_ == 1 ? static_cast<double>(m.frames) : wl;
+                const double dx = static_cast<double>(x - panX0_);
+                // The overview's frame follows the finger; on the waveform the waveform itself does (the window
+                // moves the other way).
+                const double ws = std::clamp(panStart_ + (pan_ == 1 ? dx : -dx) / span * spanFrames, 0.0,
+                                             std::max(0.0, static_cast<double>(m.frames) - wl));
+                centre_ = (ws + wl / 2.0) / static_cast<double>(m.frames);
+                return true;
+            }
+            return contains(kEditor, x, y) || contains(kOverview, x, y);
+        }
+        if (e.value != touch::kDown)
+            return false;
+        if (contains(kOverview, x, y) && m.frames > 0 && ! recording())
+        {
+            // A touch on the overview jumps the window to that point at once; a drag goes on from there.
+            const double at = static_cast<double>(std::clamp((x - kOverview.x - 24) / (kOverview.w - 48), 0.0f, 1.0f));
+            centre_ = clampCentre(at, m.frames, m.zoomX);
+            pan_ = 1;
+            panX0_ = x;
+            panStart_ = WaveformEditor::windowStart(editorModel());
             return true;
         }
-        if (e.value != touch::kDown || ! contains(kEditor, x, y) || m.frames <= 0 || recording())
+        if (! contains(kEditor, x, y) || m.frames <= 0 || recording())
             return contains(kEditor, x, y);
         const float xs = WaveformEditor::xOf(m, plot, m.start), xe = WaveformEditor::xOf(m, plot, m.end);
         const bool top = y < kEditor.y + kEditor.h / 2;
         if (top && std::fabs(x - (xs + 12)) < 28)
-            drag_ = active_ = 0;
+            drag_ = 0;
         else if (! top && std::fabs(x - (xe - 12)) < 28)
-        {
             drag_ = 1;
-            active_ = 2;
+        else // away from the flags: dragging pans the zoomed waveform
+        {
+            pan_ = 2;
+            panX0_ = x;
+            panStart_ = WaveformEditor::windowStart(m);
         }
         return true;
     }
@@ -606,7 +658,12 @@ private:
     ScreenHost* host_;
     smp::Settings settings_;
     double zoomX_ = 1, centre_ = 0.5;
-    int drag_ = -1, active_ = 0;
+    int drag_ = -1;
+    // Pan gesture: 0 none, 1 on the overview (the window frame follows the finger), 2 on the waveform (the waveform
+    // follows the finger). panStart_ is the window's start frame when the touch went down.
+    int pan_ = 0;
+    float panX0_ = 0;
+    double panStart_ = 0;
     mutable smp::InputLevel input_ {};
     mutable RectF chipRect_ {};
     mutable std::array<char, 48> device_ {};

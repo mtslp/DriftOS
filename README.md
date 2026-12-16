@@ -113,7 +113,9 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   the first 16 exported slices, in order, to tracks 1–16 of the current scene. It skips non-sample tracks and slices
   longer than 64 seconds. Both actions ask before replacing samples and support one-step undo. The individual WAV files
   stay in the Samples library. FILES can normalize a long mono or stereo recording to a fresh 24-bit WAV at −0.1 dBFS.
-  BACK cancels the operation. SAMPLING/EDIT blends gain across the edges of a normalized selection.
+  BACK cancels the operation. SAMPLING/EDIT blends gain across the edges of a normalized selection. In the editor,
+  turning the selector past SAVE CHANGES zooms the waveform about the centre of the visible window; a touch on the
+  overview jumps the window there, and dragging the overview or the waveform pans it, as on PLAYBACK.
 - **FILES** opens the internal sampler folder or the whole USB stick. BACK returns to the parent folder or the list of
   locations. FILES and BROWSE count the visible contents of each folder in the background.
   SYSTEM marks protected entries. Open one for the reason or to copy a file into a writable folder.
