@@ -470,7 +470,8 @@ void LiveSampler::afterWrite(std::int64_t head, int channels, CaptureStatus* sta
         state_ = LiveState::Done;
         if (status != nullptr) // the record the services build from: the next arm leaves it
             status->writeFinished({seq_, take_.start, take_.length, margin_, take_.track, scene_, channels,
-                                   status->sourceStart.load(std::memory_order_relaxed), take_.nudge});
+                                   status->sourceStart.load(std::memory_order_relaxed), take_.nudge,
+                                   static_cast<float>(bpm_), bars_});
         publish(status);
     }
 }

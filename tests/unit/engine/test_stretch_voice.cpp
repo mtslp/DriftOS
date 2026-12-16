@@ -33,6 +33,13 @@ long lastAbove(const std::vector<float>& x, float level)
             return static_cast<long>(i);
     return -1;
 }
+float peakOf(const std::vector<float>& x)
+{
+    float p = 0.0f;
+    for (float v : x)
+        p = std::max(p, std::fabs(v));
+    return p;
+}
 long firstAbove(const std::vector<float>& x, float level)
 {
     for (std::size_t i = 0; i < x.size(); ++i)
@@ -385,4 +392,50 @@ TEST_CASE("stretch voice: a live MASTER TEMPO engine change keeps the audible po
         error = std::max(error, std::abs(in[i] - out.mainL[i]));
     CHECK(error < 1.0e-5f);
     CHECK(rig.voice.ended());
+}
+
+TEST_CASE("stretch voice: an unknown sample BPM estimates from the played region, not the file's margins",
+          "[stretch][voice]")
+{
+    // A live take: 1 bar at 120 BPM (2 s = 88200 frames) plus one beat of margin on each side (2 x 22050): the file
+    // is 3 s. Estimating the whole file at 120 BPM would read 3 s as 2 bars = 160 BPM, stretching the bar to
+    // 88200 x 160 / 120 = 117600 output frames; the region is one bar at 120 BPM and plays at unity.
+    const std::vector<float> oneBar = sine(88200, 440.0, kRate, 0.5f);
+    std::vector<float> padded(static_cast<std::size_t>(22050 + 88200 + 22050), 0.0f);
+    std::copy(oneBar.begin(), oneBar.end(), padded.begin() + 22050);
+    const TestBuffer buf(padded);
+    Rig rig;
+    rig.voice.setSample(buf.get());
+    auto params = playback(22050, 88200, false, 22050, false, 0.0f);
+    params.stretch = StretchMode::MasterTempo;
+    const auto out = run(rig.voice, 2900, [&](int b) {
+        rig.bank.beginBlock({});
+        rig.voice.setTempo(120.0, 0.0f, 88200); // unknown sample BPM: estimated from the track's region (1 bar)
+        if (b == 0)
+            rig.voice.start(params, 0.0f, 0, 1.0f);
+    });
+    CHECK(rig.voice.playMode() == StretchMode::MasterTempo);
+    // The 88200-frame region ends near 88200 output frames (the whole-file estimate would end near 117600).
+    CHECK(std::fabs(lastAbove(out.mainL, 0.1f) - 88200.0) <= 200.0);
+    CHECK(std::fabs(frequency(out.mainL, 8000, 30000) - 440.0) <= 2.0); // pitch kept
+
+    // A looping region measures its loop (end - loop start): a live take's looped window, not the margins outside it.
+    const std::vector<float> looped = sine(44100, 330.0, kRate, 0.5f);
+    std::vector<float> withMargin(static_cast<std::size_t>(11025 + 44100 + 11025), 0.0f);
+    std::copy(looped.begin(), looped.end(), withMargin.begin() + 11025);
+    const TestBuffer loopBuf(withMargin);
+    Rig loopRig;
+    loopRig.voice.setSample(loopBuf.get());
+    auto loopParams = playback(11025, 55125, true, 11025, false, 0.0f); // region [margin, margin + 1 bar), looped
+    loopParams.stretch = StretchMode::MasterTempo;
+    const auto loopOut = run(loopRig.voice, 900, [&](int b) {
+        loopRig.bank.beginBlock({});
+        loopRig.voice.setTempo(60.0, 0.0f, 44100); // loop period 1 bar; at 60 BPM one bar is 88200 output frames
+        if (b == 0)
+            loopRig.voice.start(loopParams, 0.0f, 0, 1.0f);
+    });
+    CHECK(loopRig.voice.playMode() == StretchMode::MasterTempo);
+    CHECK(loopRig.voice.mainActive()); // it loops past one pass at 60 BPM
+    CHECK(peakOf(loopOut.mainL) > 0.05f); // still sounding on the second pass (the first ends near 88200)
+    CHECK(std::fabs(frequency(loopOut.mainL, 8000, 40000) - 330.0) <= 2.0); // pitch kept
 }

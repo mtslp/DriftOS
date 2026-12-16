@@ -986,7 +986,15 @@ void Engine::stepTracks() noexcept
         const bool scratch = (scratchTargets & (1u << t)) != 0;
         if (scratch || src.voice().scratchEngaged())
             src.voice().setScratch(scratch, scratchPos, scratchContact, scratchHold, scratchDirect);
-        src.voice().setTempo(ctx_.bpm, stretch_.sampleTempo(scene, t));
+        // The estimate of an unknown sample BPM measures the track's played period (its loop or region): a recorded
+        // take's loop sits inside its file's edit margins, so the whole file's length would give the wrong tempo.
+        std::int64_t period = 0;
+        if (const auto* buf = src.voice().sample(); buf != nullptr && buf->frames > 0)
+        {
+            const auto r = playback_.at(scene, t).region.clamp(buf->frames);
+            period = r.loop ? r.end() - r.loopStart : r.length;
+        }
+        src.voice().setTempo(ctx_.bpm, stretch_.sampleTempo(scene, t), period);
         src.voice().grantPrimes(stretch_.grantPrimes(src.masterTempoStarts()));
     }
     // Tracks on a direct output leave the main bus (faded) for it (step 12).

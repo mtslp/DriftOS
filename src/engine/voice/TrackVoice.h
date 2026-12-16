@@ -100,7 +100,10 @@ public:
     // The engine's stretcher bank and this voice's lane (message thread, before the device starts),
     // and every block the transport tempo and the sample's BPM (0 = unknown, PLY-031 estimate).
     void attachStretch(stretch::StretcherBank* bank, int lane) noexcept { stretch_.attach(bank, lane); }
-    void setTempo(double projectBpm, float sampleBpm) noexcept { stretch_.setTempo(projectBpm, sampleBpm); }
+    void setTempo(double projectBpm, float sampleBpm, std::int64_t regionFrames = 0) noexcept
+    {
+        stretch_.setTempo(projectBpm, sampleBpm, regionFrames);
+    }
     // The MASTER TEMPO starts this block's queue (and a start deferred from the last block) will ask to prime, and
     // the engine's grant for them (block start, before the render; see StretcherBank::grantPrimes).
     int masterTempoStarts() const noexcept;

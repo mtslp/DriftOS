@@ -23,6 +23,7 @@ void VoiceStretch::prepare() noexcept
     active_ = feeding_ = false;
     tailLen_ = tailPos_ = 0;
     estimatedFor_ = nullptr;
+    estimatedFrames_ = -1;
 }
 
 dsp::stretch::TimeStretcher* VoiceStretch::stretcher() const noexcept
@@ -36,10 +37,14 @@ double VoiceStretch::sampleBpm(const SampleBuffer* b) noexcept
         return static_cast<double>(sampleBpm_);
     if (b == nullptr || b->frames <= 0 || b->sampleRate <= 0.0)
         return 0.0;
-    if (b != estimatedFor_) // PLY-031 estimate, once per buffer (it then follows tempo changes like a known BPM)
+    // The track's played period, when it lies inside the buffer: a recorded take's loop, not its edit margins.
+    const std::int64_t frames = regionFrames_ > 0 && regionFrames_ <= b->frames ? regionFrames_ : b->frames;
+    // PLY-031 estimate, once per buffer and period (it then follows tempo changes like a known BPM).
+    if (b != estimatedFor_ || frames != estimatedFrames_)
     {
         estimatedFor_ = b;
-        estimatedBpm_ = sampleTempo(0.0, 0.0, static_cast<double>(b->frames) / b->sampleRate, projectBpm_).bpm;
+        estimatedFrames_ = frames;
+        estimatedBpm_ = sampleTempo(0.0, 0.0, static_cast<double>(frames) / b->sampleRate, projectBpm_).bpm;
     }
     return estimatedBpm_;
 }
