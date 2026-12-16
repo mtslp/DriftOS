@@ -6,6 +6,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <string_view>
@@ -555,6 +556,42 @@ TEST_CASE("ribbon.repeat: stopped, it free-runs from the touch; pressure sets th
         s.collect(block(n, 133.37, false), h);
     CHECK(h.events.empty());
     CHECK_FALSE(s.repeating());
+}
+
+TEST_CASE("ribbon.repeat: the router's pad pressure events set the repeat velocity (RIB-003)", "[ribbon]")
+{
+    auto r = makeRibbon();
+    r.setMode(Mode::Repeat);
+    press(r, 4, true, 100); // held at velocity 100 until a pressure arrives
+    NoteEvent pressure {};
+    pressure.track = 4;
+    pressure.pad = 4;
+    pressure.kind = NoteKind::Pressure;
+    pressure.source = NoteSource::Pad;
+    pressure.velocity = 55;
+    r.observe(std::span<const NoteEvent>(&pressure, 1), {});
+    r.onStrip(80, true); // 1/16
+    std::vector<int> velocities;
+    for (long n = 0; n < 500; ++n)
+    {
+        if (n == 200)
+        {
+            pressure.velocity = 23;
+            r.observe(std::span<const NoteEvent>(&pressure, 1), {});
+        }
+        Hits h;
+        r.collect(block(n, 120.0, true), h);
+        idle(r);
+        for (const auto& e : h.events)
+        {
+            CHECK(e.track == 4);
+            velocities.push_back(e.velocity);
+        }
+    }
+    REQUIRE(velocities.size() >= 4);
+    CHECK(velocities.front() == 55);
+    CHECK(velocities.back() == 23);
+    CHECK(std::find(velocities.begin(), velocities.end(), 100) == velocities.end());
 }
 
 TEST_CASE("ribbon.repeat: HOLD keeps the rate after the release while a pad is held; pad release stops", "[ribbon]")

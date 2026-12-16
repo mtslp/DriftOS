@@ -627,6 +627,16 @@ void Ribbon::observe(std::span<const notes::NoteEvent> events, const notes::PadS
             sliceMask_ = static_cast<std::uint16_t>(sliceMask_ & ~(1u << e.track));
             continue;
         }
+        if (e.kind == notes::NoteKind::Pressure && ! e.padReleased)
+        {
+            // RIB-003: the pad's pressure is the repeat's velocity (the hit's velocity until one arrives). The router
+            // delivers the pressure of a held pad as an event of its track; a plug-in SCALE pad keeps its own.
+            notes_[e.track].pressure = e.velocity;
+            if (pad && (heldPads_ & (1u << (kTracks + e.pad))) &&
+                notes_[static_cast<std::size_t>(kTracks + e.pad)].pressId == e.noteId)
+                notes_[static_cast<std::size_t>(kTracks + e.pad)].pressure = e.velocity;
+            continue;
+        }
         const bool released = e.kind == notes::NoteKind::Off || e.padReleased;
         if (released && heldCount_[e.track] > 0)
             --heldCount_[e.track];
