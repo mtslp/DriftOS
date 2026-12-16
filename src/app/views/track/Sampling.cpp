@@ -27,6 +27,7 @@
 #include "app/EngineHost.h"
 #include "app/ExtAudioHost.h"
 #include "app/SampleHost.h"
+#include "base/os/File.h"
 #include "base/rt/CaptureHub.h"
 #include "domain/SampleEdits.h"
 #include "domain/SliceEdits.h"
@@ -39,6 +40,9 @@
 #include "gui/screens/sampling/SamplingView.h"
 #include "model/Project.h"
 #include "platform/shared/audio/WavWriter.h"
+#include "services/interop/sp16/StockDisk.h"
+#include "services/interop/sp16/ValueTreeCodec.h"
+#include "services/library/Locations.h"
 
 #include <algorithm>
 #include <array>
@@ -410,6 +414,69 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
         }
     }
 
+    // The stock "<file>.dat" sidecar (SampleAdjunctData: the sample's bar length and BPM): a recorded take's exact
+    // tempo for TIME STRETCH (PLY-031), so its loop is not estimated from the file length (a live take keeps one beat
+    // of margin on each side). Written as a part file and renamed.
+    static bool writeSidecar(const fs::path& file, double bpm, double bars)
+    {
+        if (! (bpm > 0.0) || ! (bars > 0.0))
+            return false;
+        namespace sp = services::interop::sp16;
+        sp::Node node;
+        node.type = "SampleAdjunctData";
+        node.props = {{"bar", sp::Var::ofDouble(bars)}, {"bpm", sp::Var::ofDouble(bpm)}};
+        const auto bytes = sp::encodeTree(node);
+        const auto dat = file.string() + ".dat";
+        const auto part = dat + ".part";
+        std::error_code ec;
+        if (! base::os::writeFileSynced(part, bytes))
+            return false;
+        fs::rename(part, dat, ec);
+        if (ec)
+        {
+            fs::remove(part, ec);
+            return false;
+        }
+        return true;
+    }
+    // An edit's new file keeps the tempo sidecar of the file it came from: the same bars for the same frames, the
+    // bar count scaled when the edit trimmed the length.
+    static void copySidecar(const fs::path& fromDat, const fs::path& toFile, double frameScale = 1.0)
+    {
+        namespace sp = services::interop::sp16;
+        std::error_code ec;
+        if (fromDat.empty() || ! fs::is_regular_file(fromDat, ec))
+            return;
+        auto bytes = base::os::readFile(fromDat.string(), sp::kMaxWavDatBytes + 1);
+        if (! bytes)
+            return;
+        const auto parsed = sp::parseWavDat(bytes.value());
+        if (! parsed || ! (parsed.value().bpm > 0.0) || ! (parsed.value().bar > 0.0))
+            return;
+        const double bars = parsed.value().bar * frameScale;
+        if (bars > 0.0)
+            writeSidecar(toFile, parsed.value().bpm, bars);
+    }
+    // The sidecar of the sample on (scene, track) now, if it has one.
+    fs::path sidecarOf(int scene, int track) const
+    {
+        if (sh.ctx.samples == nullptr)
+            return {};
+        const auto& tracks = sh.ctx.samples->tracks();
+        const auto model = tracks.path(base::SceneIndex {scene & (base::kScenes - 1)},
+                                       base::TrackIndex {track & (base::kTracks - 1)});
+        if (model.empty())
+            return {};
+        const auto file = lib::resolveSamplePath(model, tracks.roots());
+        return file ? fs::path(file->string() + ".dat") : fs::path {};
+    }
+    static void removeRecording(const fs::path& file)
+    {
+        std::error_code ec;
+        fs::remove(file, ec);
+        fs::remove(file.string() + ".dat", ec);
+    }
+
     // `frames` frames from `fetch(at, n, l, r)` (false = lost) → a 16-bit WAV of `channels` (1: the left side) at
     // `file`, written as a part file and renamed. False = failed (nothing left behind).
     template <class Fetch>
@@ -467,7 +534,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
 
     // Preserve the exact window and both edit margins, padding unavailable SOURCE history with silence.
     fs::path writeTake(int scene, int track, std::int64_t from, std::int64_t frames, int channels,
-                       const cap::FinishedTake* live = nullptr)
+                       const cap::FinishedTake* live = nullptr, double bpm = 0.0, double bars = 0.0)
     {
         const auto dir = recordings();
         if (dir.empty() || frames <= 0)
@@ -488,7 +555,10 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
             }
             return begin == end || hub->ring.read(pos + begin, end - begin, l + begin, r + begin);
         });
-        return ok ? file : fs::path {};
+        if (! ok)
+            return {};
+        writeSidecar(file, bpm, bars); // a failed sidecar leaves the take playable, estimated from its loop
+        return file;
     }
 
     static model::playback::RegionFrames liveRegion(std::int64_t margin, std::int64_t length, int nudge)
@@ -679,11 +749,12 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
         const auto original = liveSample;
         const auto* ref = sh.project().sample(original);
         const auto file = freeFile(dir, safeName(ref != nullptr ? ref->name : "TAKE") + " NORM");
+        const auto sidecar = sidecarOf(liveScene, liveTrack);
         enum class Output { Failed, Silent, Written };
         auto output = std::make_shared<Output>(Output::Failed);
         normalizing = true;
         samples.workers().run(
-            [buffer = std::move(buffer), file, output, start, end] {
+            [buffer = std::move(buffer), file, sidecar, output, start, end] {
                 const int channels = buffer->channels > 1 ? 2 : 1;
                 const double gain = normalizationGain(*buffer.get(), channels, start, end - start);
                 if (gain == 0)
@@ -706,7 +777,10 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                     return true;
                 });
                 if (written)
+                {
+                    copySidecar(sidecar, file); // the same frames and tempo
                     *output = Output::Written;
+                }
             },
             [weak = weak_from_this(), file, output, scene, track, original] {
                 const auto part = weak.lock();
@@ -746,16 +820,14 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                                 else
                                 {
                                     // A repeated edit after Undo can produce the same version again.
-                                    std::error_code ec;
-                                    fs::remove(file, ec);
+                                    removeRecording(file);
                                 }
                                 owner->selectLiveVersion(*version);
                                 owner->sh.toast("Take normalized");
                                 return;
                             }
                         }
-                        std::error_code ec;
-                        fs::remove(file, ec);
+                        removeRecording(file);
                         if (! loaded)
                             owner->sh.toast("The normalized take could not be loaded");
                     });
@@ -837,7 +909,10 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
             }
             std::erase_if(takes, [&](const Take& t) { return t.scene == scene && t.track == track; }); // now saved
             if (replace)
+            {
+                copySidecar(sidecarOf(scene, track), file, static_cast<double>(length) / static_cast<double>(b->frames));
                 assignFile(scene, track, file, true, false);
+            }
             sh.toast("Saved to Recordings/");
             return true;
         }
@@ -883,6 +958,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
             sh.toast("The edit could not be saved");
             return false;
         }
+        copySidecar(sidecarOf(scene, track), file); // the same frames and tempo
         std::erase_if(takes, [&](const Take& t) { return t.scene == scene && t.track == track; });
         assignFile(scene, track, file, false, true);
         return true;
@@ -971,10 +1047,12 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
         const auto file = freeFile(dir, (name.empty() ? "SAMPLE" : name) + std::string(reverse ? " REVERSE" : " TRIM"));
         const auto generation = sh.bus().generation();
         const auto frames = sample->frames;
+        const auto sidecar = sidecarOf(scene, track);
+        const double frameScale = reverse ? 1.0 : static_cast<double>(length) / static_cast<double>(frames);
         auto written = std::make_shared<bool>(false);
         editing = true;
         sh.ctx.samples->workers().run(
-            [sample = std::move(sample), file, written, start, length, reverse] {
+            [sample = std::move(sample), file, sidecar, frameScale, written, start, length, reverse] {
                 const int channels = sample->channels > 1 ? 2 : 1;
                 using Format = platform::shared::WavSampleFormat;
                 const auto format = sample->format == dsp::SampleFormat::Int16 ? Format::Pcm16
@@ -997,6 +1075,8 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                     }
                     return true;
                 }, format);
+                if (*written)
+                    copySidecar(sidecar, file, frameScale);
             },
             [weak = weak_from_this(), written, file, scene, track, playback, generation, start, frames, reverse] {
                 const auto part = weak.lock();
@@ -1139,6 +1219,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
             return;
         const auto original = liveSample;
         const auto file = freeFile(dir, "LIVE OVERDUB");
+        const auto sidecar = sidecarOf(liveScene, liveTrack);
         const auto length = liveLength;
         const auto generation = sh.bus().generation();
         const auto ticket = ++overdubTicket;
@@ -1148,7 +1229,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
         hub->retain();
         std::shared_ptr<const cap::CaptureHub> capture(hub, [](const cap::CaptureHub* held) { held->release(); });
         samples.workers().run(
-            [capture, sample, file, result, captureStart, start, length, channels] {
+            [capture, sample, file, sidecar, result, captureStart, start, length, channels] {
                 const auto& base = *sample.get();
                 const auto outChannels = std::max(channels, static_cast<int>(base.channels));
                 bool audible = false;
@@ -1182,19 +1263,20 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                     }, platform::shared::WavSampleFormat::Float32);
                 if (written && ! audible)
                 {
-                    std::error_code ec;
-                    fs::remove(file, ec);
+                    removeRecording(file);
                     *result = Result::Silent;
                 }
                 else if (written)
+                {
+                    copySidecar(sidecar, file); // the same frames and tempo
                     *result = Result::Written;
+                }
             },
             [weak = weak_from_this(), result, file, scene, track, original, ticket, generation] {
                 const auto owner = weak.lock();
                 if (! owner || owner->overdubTicket != ticket)
                 {
-                    std::error_code ec;
-                    fs::remove(file, ec);
+                    removeRecording(file);
                     return;
                 }
                 if (*result != Result::Written)
@@ -1238,8 +1320,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                                 part->sh.ctx.samples->keepLiveVoiceFor(-1, -1, {});
                             }
                         }
-                        std::error_code ec;
-                        fs::remove(file, ec);
+                        removeRecording(file);
                     });
             });
     }
@@ -1339,7 +1420,16 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
                 const int scene = st.takeScene.load(std::memory_order_relaxed) & (base::kScenes - 1);
                 const int track = st.takeTrack.load(std::memory_order_relaxed) & (base::kTracks - 1);
                 const int channels = st.takeChannels.load(std::memory_order_relaxed) == 1 ? 1 : 2;
-                if (const auto file = writeTake(scene, track, start, end - start, channels); ! file.empty())
+                // REC LENGTH bars: the take is that many bars at its tempo (an early stop is the bars it did get);
+                // write its exact tempo as the stock sidecar. A take of OFF length claims no tempo.
+                const float bpm = st.takeBpm.load(std::memory_order_relaxed);
+                const bool synced = st.takeBars.load(std::memory_order_relaxed) > 0 && bpm > 0.0f && hub->sampleRate > 0.0;
+                const double bars = synced ? static_cast<double>(end - start) * static_cast<double>(bpm) /
+                                                 (240.0 * hub->sampleRate) // lint-ok: 4 beats per bar × 60 s
+                                           : 0.0;
+                if (const auto file = writeTake(scene, track, start, end - start, channels, nullptr,
+                                                synced ? static_cast<double>(bpm) : 0.0, bars);
+                    ! file.empty())
                     loadTake(scene, track, file);
                 else
                     sh.toast("The recording could not be saved");
@@ -1383,7 +1473,9 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
             const int scene = f.scene & (base::kScenes - 1);
             const int track = f.track & (base::kTracks - 1);
             const int channels = f.channels == 1 ? 1 : 2; // the source when the take finished
-            if (const auto file = writeTake(scene, track, from, to - from, channels, &f); ! file.empty())
+            if (const auto file = writeTake(scene, track, from, to - from, channels, &f,
+                                            static_cast<double>(f.bpm), static_cast<double>(f.bars));
+                ! file.empty())
             {
                 liveTrack = track;
                 liveScene = scene;
@@ -1442,8 +1534,7 @@ struct SamplingPart : std::enable_shared_from_this<SamplingPart>
         const Take take = *t;
         std::erase_if(takes, [&](const Take& o) { return o.scene == take.scene && o.track == take.track; });
         domain::restoreSample(sh.bus(), take.scene, take.track, take.playback, take.slices, "DISCARD RECORDING");
-        std::error_code ec;
-        fs::remove(take.file, ec);
+        removeRecording(take.file);
         if (take.live && liveTrack == take.track && liveScene == take.scene)
         {
             control(ControlId::LiveUnload, 0, false, take.track);

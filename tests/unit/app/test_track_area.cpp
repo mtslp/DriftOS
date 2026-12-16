@@ -7,6 +7,8 @@
 #include "app/GuiHost.h"
 #include "app/ModelParamSource.h"
 #include "app/SampleHost.h"
+#include "base/os/File.h"
+#include "services/interop/sp16/StockDisk.h"
 #include "app/SettingsValues.h"
 #include "app/UiRouter.h"
 #include "app/views/Areas.h"
@@ -1451,15 +1453,27 @@ TEST_CASE("track area: SAMPLING turns a finished take into the track's sample; D
     st.takeScene = 0;
     st.takeChannels = 1;
     st.takeSeq = 1;
+    st.takeBars = 2; // REC LENGTH 2 bars at 120 BPM: the take's tempo is written as its sidecar
+    st.takeBpm = 120.0f;
     st.state = static_cast<std::int32_t>(base::capture::RecState::Done);
     a.router.frame(0);
     const auto file = lib / "Recordings" / "REC S01 T02 001.wav";
     REQUIRE(fs::exists(file));
+    REQUIRE(fs::exists(file.string() + ".dat"));
+    {
+        const auto bytes = base::os::readFile(file.string() + ".dat");
+        REQUIRE(bytes);
+        const auto dat = services::interop::sp16::parseWavDat(bytes.value());
+        REQUIRE(dat);
+        CHECK(dat.value().bpm == 120.0);
+        CHECK(dat.value().bar == Catch::Approx(10000.0 * 120.0 / (240.0 * 44100.0)).margin(1e-6));
+    }
     samples.workers().drain();
     samples.frame();
     const auto& tr = a.bus.project().scenes[0].tracks[1];
     REQUIRE_FALSE(tr.playback.sample.empty());
     CHECK(tr.playback.length == 10000);
+    CHECK(samples.tracks().tempo(base::SceneIndex {0}, base::TrackIndex {1}).bpm == 120.0);
     CHECK((a.view<gui::screens::SamplingView>("sampling")->unsaved >> 1 & 1u) == 1u);
     a.router.frame(0); // the same take is built once
     CHECK_FALSE(fs::exists(lib / "Recordings" / "REC S01 T02 002.wav"));
@@ -1467,6 +1481,7 @@ TEST_CASE("track area: SAMPLING turns a finished take into the track's sample; D
     CHECK(a.cmd("sampling.discard", 1, 0));
     CHECK(a.bus.project().scenes[0].tracks[1].playback.sample.empty());
     CHECK_FALSE(fs::exists(file));
+    CHECK_FALSE(fs::exists(file.string() + ".dat"));
     CHECK(a.view<gui::screens::SamplingView>("sampling")->unsaved == 0);
     CHECK_FALSE(a.cmd("sampling.discard", 1, 0));
 
@@ -1481,7 +1496,7 @@ TEST_CASE("track area: SAMPLING turns a finished take into the track's sample; D
     st.ringChannels = 1;
     st.liveSeq = 1;
     st.liveState = static_cast<std::int32_t>(base::capture::LiveState::Done);
-    st.writeFinished({1, 2000, 4000, 500, 3, 0, 1}); // the record the take is built from (mono)
+    st.writeFinished({1, 2000, 4000, 500, 3, 0, 1, 0, 0, 100.0f, 1.0f}); // the record the take is built from (mono)
     st.liveArmAck = 1; // the engine had the arm (its echo): the take ran between two frames, never seen armed
     a.router.frame(0);
     samples.workers().drain();
@@ -1490,6 +1505,17 @@ TEST_CASE("track area: SAMPLING turns a finished take into the track's sample; D
     CHECK(region.start == 500);
     CHECK(region.loopStart == 500);
     CHECK(region.length == 4000); // one beat on each side of the WAV is for NUDGE only
+    // The live take's sidecar carries its exact tempo and bars: TIME STRETCH reads them instead of the padded WAV.
+    const auto liveFile = lib / "Recordings" / "REC S01 T04 001.wav";
+    REQUIRE(fs::exists(liveFile.string() + ".dat"));
+    {
+        const auto bytes = base::os::readFile(liveFile.string() + ".dat");
+        REQUIRE(bytes);
+        const auto dat = services::interop::sp16::parseWavDat(bytes.value());
+        REQUIRE(dat);
+        CHECK(dat.value().bpm == 100.0);
+        CHECK(dat.value().bar == 1.0);
+    }
     v = a.view<gui::screens::SamplingView>("sampling");
     CHECK(v->liveTrack == 3);
     CHECK(v->liveUnsaved);
