@@ -1067,7 +1067,7 @@ TEST_CASE("track area: BROWSE lists the library, loads a file onto a track and u
     CHECK(v->info[static_cast<std::size_t>(kick)].seconds == Catch::Approx(0.1f).margin(1e-3));
 
     REQUIRE(a.cmd("browse.focus", kick));
-    REQUIRE(a.cmd("browse.resume", 5));
+    REQUIRE(a.cmd("browse.resume", 7)); // an empty track: the tree as it was left, the last folder
     CHECK(a.view<gui::screens::BrowseView>("browse")->focusRow == kick);
     REQUIRE(a.cmd("browse.search.snare"));
     a.router.values().set("browse.filterType", 0, 0.0f);
@@ -1095,6 +1095,21 @@ TEST_CASE("track area: BROWSE lists the library, loads a file onto a track and u
     REQUIRE(a.cmd("browse.open", 2));
     v = a.view<gui::screens::BrowseView>("browse");
     CHECK(v->focusSerial == serial + 1);
+    REQUIRE(v->focusRow >= 0);
+    CHECK(v->rows[static_cast<std::size_t>(v->focusRow)].name == "kick.wav");
+
+    // Entering BROWSE on a sample track opens its file, even after a TEXT search; on an empty track it restores the
+    // folder left last.
+    REQUIRE(a.cmd("browse.search.snare"));
+    REQUIRE(a.cmd("browse.resume", 5)); // track 6: snare.wav
+    v = a.view<gui::screens::BrowseView>("browse");
+    CHECK(a.router.values().get("browse.filterType", 0) == 0.0f);
+    REQUIRE(v->focusRow >= 0);
+    CHECK(v->rows[static_cast<std::size_t>(v->focusRow)].name == "snare.wav");
+    REQUIRE(a.cmd("browse.resume", 2));
+    CHECK(a.view<gui::screens::BrowseView>("browse")->rows[static_cast<std::size_t>(a.view<gui::screens::BrowseView>("browse")->focusRow)].name == "kick.wav");
+    REQUIRE(a.cmd("browse.resume", 7)); // empty: the folder left last (Drums, on kick.wav)
+    v = a.view<gui::screens::BrowseView>("browse");
     REQUIRE(v->focusRow >= 0);
     CHECK(v->rows[static_cast<std::size_t>(v->focusRow)].name == "kick.wav");
 
